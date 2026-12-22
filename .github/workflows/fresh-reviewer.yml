@@ -1,0 +1,110 @@
+name: Fresh Reviewer
+
+# Deterministic Gate 2 check on every pull request.
+# No secrets, no LLM calls, read-only token.
+#
+# Independence: the reviewer script is extracted from the BASE ref into
+# $RUNNER_TEMP (outside the worktree) and run from there, and the frozen
+# stamp is loaded from the base tree (--stamp-ref base). The head under
+# review never supplies the judge or the rules. A head diff touching the
+# stamp, ci_reviewer.py, or any workflow file BLOCKs as always-human.
+# Bootstrap: the first PR that installs ci_reviewer.py has no base copy,
+# so extraction fails closed; that install is an always-human merge.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fresh-reviewer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fresh-reviewer:
+    name: Fresh reviewer (deterministic)
+    runs-on: ubuntu-latest
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out pull request with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Extract reviewer from base ref, clear stale verdict
+        run: |
+          rm -f review.json "$RUNNER_TEMP/review.json" "$RUNNER_TEMP/ci_reviewer.py"
+          git show "$BASE_SHA:ci_reviewer.py" > "$RUNNER_TEMP/ci_reviewer.py"
+
+      - name: Run deterministic fresh reviewer from base copy
+        id: review
+        continue-on-error: true
+        run: >-
+          python "$RUNNER_TEMP/ci_reviewer.py" check
+          --repo .
+          --base "$BASE_SHA"
+          --head "$HEAD_SHA"
+          --stamp-ref base
+          --out "$RUNNER_TEMP/review.json"
+
+      - name: Upload review verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fresh-reviewer-verdict
+          path: ${{ runner.temp }}/review.json
+          if-no-files-found: warn
+
+      - name: Fail closed unless outcome matches verdict
+        if: always()
+        env:
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          outcome = os.environ.get("REVIEW_OUTCOME", "")
+          review_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "review.json"
+          if not review_path.is_file():
+              print("::error::fresh reviewer produced no review.json")
+              sys.exit(1)
+          try:
+              review = json.loads(review_path.read_text(encoding="utf-8"))
+          except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+              print(f"::error::review.json is not valid JSON: {exc}")
+              sys.exit(1)
+          verdict = str(review.get("verdict", "")).strip().upper()
+          print(f"Fresh reviewer verdict: {verdict or '(missing)'} "
+                f"(step outcome: {outcome or '(missing)'})")
+          if verdict not in {"PASS", "PASS_WITH_NOTES", "PASS WITH NOTES",
+                             "BLOCK"}:
+              print("::error::verdict missing or unrecognised; failing closed")
+              sys.exit(1)
+          # A failure outcome is accepted only as a BLOCK verdict; a
+          # success outcome only as PASS/PASS_WITH_NOTES. Any mismatch
+          # (crash with stale PASS, BLOCK with success) fails closed.
+          if outcome == "failure" and verdict != "BLOCK":
+              print("::error::reviewer step failed without a BLOCK verdict")
+              sys.exit(1)
+          if outcome == "success" and verdict == "BLOCK":
+              print("::error::BLOCK verdict with success outcome; mismatch")
+              sys.exit(1)
+          if outcome not in {"success", "failure"}:
+              print("::error::reviewer step did not complete normally")
+              sys.exit(1)
+          if verdict == "BLOCK":
+              print("::error::fresh reviewer verdict is BLOCK; see the "
+                    "uploaded review.json artefact")
+              sys.exit(1)
+          PY
